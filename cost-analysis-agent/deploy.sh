@@ -40,14 +40,33 @@ fi
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 echo -e "${GREEN}✓ Cuenta AWS: $ACCOUNT_ID${NC}"
 
+# Buscar la plantilla de CloudFormation
+TEMPLATE_PATH=""
+if [ -f "cloudformation-template.yaml" ]; then
+    TEMPLATE_PATH="cloudformation-template.yaml"
+elif [ -f "templates/cloudformation-template.yaml" ]; then
+    TEMPLATE_PATH="templates/cloudformation-template.yaml"
+else
+    echo -e "${RED}Error: No se encuentra cloudformation-template.yaml${NC}"
+    echo "Buscado en:"
+    echo "  - ./cloudformation-template.yaml"
+    echo "  - ./templates/cloudformation-template.yaml"
+    exit 1
+fi
+
+echo -e "${GREEN}✓ Plantilla encontrada: $TEMPLATE_PATH${NC}"
+
 # Validar que la plantilla sea válida
 echo -e "${YELLOW}Validando plantilla de CloudFormation...${NC}"
 if aws cloudformation validate-template \
-    --template-body file://cloudformation-template.yaml \
+    --template-body file://$TEMPLATE_PATH \
     --region $REGION &> /dev/null; then
     echo -e "${GREEN}✓ Plantilla válida${NC}"
 else
     echo -e "${RED}Error: La plantilla no es válida${NC}"
+    aws cloudformation validate-template \
+        --template-body file://$TEMPLATE_PATH \
+        --region $REGION
     exit 1
 fi
 
@@ -59,15 +78,20 @@ if aws cloudformation describe-stacks \
     
     echo -e "${YELLOW}El stack ya existe. Actualizando...${NC}"
     
-    aws cloudformation update-stack \
+    UPDATE_OUTPUT=$(aws cloudformation update-stack \
         --stack-name $STACK_NAME \
-        --template-body file://cloudformation-template.yaml \
+        --template-body file://$TEMPLATE_PATH \
         --parameters \
             ParameterKey=BedrockModelId,ParameterValue=$BEDROCK_MODEL \
             ParameterKey=AgentName,ParameterValue=CostAnalysisAgent \
             ParameterKey=LambdaTimeout,ParameterValue=30 \
         --capabilities CAPABILITY_NAMED_IAM \
-        --region $REGION
+        --region $REGION 2>&1)
+    
+    if [[ $UPDATE_OUTPUT == *"No updates are to be performed"* ]]; then
+        echo -e "${YELLOW}⚠ No hay cambios para actualizar${NC}"
+        exit 0
+    fi
     
     echo -e "${YELLOW}Esperando a que se complete la actualización...${NC}"
     aws cloudformation wait stack-update-complete \
@@ -80,7 +104,7 @@ else
     
     aws cloudformation create-stack \
         --stack-name $STACK_NAME \
-        --template-body file://cloudformation-template.yaml \
+        --template-body file://$TEMPLATE_PATH \
         --parameters \
             ParameterKey=BedrockModelId,ParameterValue=$BEDROCK_MODEL \
             ParameterKey=AgentName,ParameterValue=CostAnalysisAgent \
