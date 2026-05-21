@@ -1,0 +1,194 @@
+{
+  "openapi": "3.0.0",
+  "info": {
+    "title": "AWS Cost Explorer API",
+    "version": "1.0.0",
+    "description": "API para obtener costos y pronósticos de AWS con parámetros personalizables"
+  },
+  "paths": {
+    "/costs": {
+      "get": {
+        "summary": "Obtener costos por servicio",
+        "description": "Retorna los costos desglosados por servicio de AWS",
+        "operationId": "getCosts",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "Número de días hacia atrás (default: 30)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Costos obtenidos exitosamente",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "period": {
+                      "type": "string"
+                    },
+                    "total_cost": {
+                      "type": "number"
+                    },
+                    "services": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "service": {
+                            "type": "string"
+                          },
+                          "amount": {
+                            "type": "number"
+                          },
+                          "currency": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "total_services": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/costs-by-date": {
+      "get": {
+        "summary": "Obtener costos por rango de fechas",
+        "description": "Retorna los costos con granularidad personalizable",
+        "operationId": "getCostsByDate",
+        "parameters": [
+          {
+            "name": "start_date",
+            "in": "query",
+            "description": "Fecha de inicio (YYYY-MM-DD)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "end_date",
+            "in": "query",
+            "description": "Fecha de fin (YYYY-MM-DD)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "granularity",
+            "in": "query",
+            "description": "Granularidad de los datos",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": ["DAILY", "MONTHLY", "HOURLY"],
+              "default": "DAILY"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Costos obtenidos exitosamente",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "date_range": {
+                      "type": "string"
+                    },
+                    "granularity": {
+                      "type": "string"
+                    },
+                    "results": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "period_start": {
+                            "type": "string"
+                          },
+                          "period_end": {
+                            "type": "string"
+                          },
+                          "total": {
+                            "type": "number"
+                          },
+                          "top_services": {
+                            "type": "array"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/forecast": {
+      "get": {
+        "summary": "Obtener pronóstico de costos",
+        "description": "Retorna el pronóstico de costos de AWS",
+        "operationId": "getForecast",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "Número de días hacia adelante (default: 30)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Pronóstico obtenido exitosamente",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "forecast_period": {
+                      "type": "string"
+                    },
+                    "forecasted_cost": {
+                      "type": "number"
+                    },
+                    "currency": {
+                      "type": "string"
+                    },
+                    "days": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

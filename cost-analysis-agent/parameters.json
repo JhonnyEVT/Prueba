@@ -1,0 +1,14 @@
+[
+  {
+    "ParameterKey": "BedrockModelId",
+    "ParameterValue": "anthropic.claude-3-sonnet-20240229-v1:0"
+  },
+  {
+    "ParameterKey": "AgentName",
+    "ParameterValue": "CostAnalysisAgent"
+  },
+  {
+    "ParameterKey": "LambdaTimeout",
+    "ParameterValue": "30"
+  }
+]

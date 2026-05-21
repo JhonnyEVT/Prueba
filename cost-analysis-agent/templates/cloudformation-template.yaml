@@ -1,0 +1,506 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Stack completo para análisis de costos AWS con Bedrock Agent'
+
+Parameters:
+  BedrockModelId:
+    Type: String
+    Default: 'anthropic.claude-3-sonnet-20240229-v1:0'
+    Description: 'ID del modelo de Bedrock a usar'
+    AllowedValues:
+      - 'anthropic.claude-3-sonnet-20240229-v1:0'
+      - 'anthropic.claude-3-haiku-20240307-v1:0'
+      - 'anthropic.claude-3-5-sonnet-20240620-v1:0'
+  
+  AgentName:
+    Type: String
+    Default: 'CostAnalysisAgent'
+    Description: 'Nombre del agente de Bedrock'
+  
+  LambdaTimeout:
+    Type: Number
+    Default: 30
+    MinValue: 10
+    MaxValue: 900
+    Description: 'Timeout de la función Lambda en segundos'
+
+Resources:
+  # ==================== IAM ROLES ====================
+  
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-LambdaRole'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: CostExplorerAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ce:GetCostAndUsage
+                  - ce:GetCostForecast
+                Resource: '*'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-LambdaRole'
+
+  BedrockAgentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-BedrockAgentRole'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:agent/*'
+      Policies:
+        - PolicyName: BedrockModelAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource: !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}'
+        - PolicyName: LambdaInvokeAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt CostExplorerLambda.Arn
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-BedrockAgentRole'
+
+  # ==================== LAMBDA FUNCTION ====================
+  
+  CostExplorerLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-CostExplorer'
+      Runtime: python3.11
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: !Ref LambdaTimeout
+      MemorySize: 256
+      Environment:
+        Variables:
+          LOG_LEVEL: INFO
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          from datetime import datetime, timedelta
+          
+          ce_client = boto3.client('ce')
+          
+          def lambda_handler(event, context):
+              print(f"Received event: {json.dumps(event)}")
+              
+              try:
+                  api_path = event.get('apiPath', '')
+                  parameters = extract_parameters(event)
+                  
+                  if api_path == '/costs':
+                      result = get_costs_by_service(parameters)
+                  elif api_path == '/costs-by-date':
+                      result = get_costs_by_date_range(parameters)
+                  elif api_path == '/forecast':
+                      result = get_cost_forecast(parameters)
+                  else:
+                      return bedrock_response(event, 400, {'error': 'Invalid API path'})
+                  
+                  return bedrock_response(event, 200, result)
+              
+              except Exception as e:
+                  print(f"Error: {str(e)}")
+                  return bedrock_response(event, 500, {'error': str(e)})
+          
+          def extract_parameters(event):
+              params = {}
+              
+              if 'parameters' in event:
+                  for param in event['parameters']:
+                      params[param['name']] = param['value']
+              
+              if 'requestBody' in event and 'content' in event['requestBody']:
+                  content = event['requestBody']['content']
+                  if 'application/json' in content:
+                      body = json.loads(content['application/json']['body'])
+                      params.update(body)
+              
+              return params
+          
+          def parse_date(date_str, default_offset_days=0):
+              if not date_str:
+                  return (datetime.now().date() + timedelta(days=default_offset_days)).strftime('%Y-%m-%d')
+              
+              try:
+                  parsed = datetime.strptime(date_str, '%Y-%m-%d')
+                  return parsed.strftime('%Y-%m-%d')
+              except:
+                  return (datetime.now().date() + timedelta(days=default_offset_days)).strftime('%Y-%m-%d')
+          
+          def get_costs_by_service(params):
+              days = int(params.get('days', 30))
+              end_date = datetime.now().date()
+              start_date = end_date - timedelta(days=days)
+              
+              response = ce_client.get_cost_and_usage(
+                  TimePeriod={
+                      'Start': start_date.strftime('%Y-%m-%d'),
+                      'End': end_date.strftime('%Y-%m-%d')
+                  },
+                  Granularity='MONTHLY',
+                  Metrics=['UnblendedCost'],
+                  GroupBy=[{'Type': 'DIMENSION', 'Key': 'SERVICE'}]
+              )
+              
+              costs = []
+              for result in response['ResultsByTime']:
+                  for group in result['Groups']:
+                      service = group['Keys'][0]
+                      amount = float(group['Metrics']['UnblendedCost']['Amount'])
+                      if amount > 0:
+                          costs.append({
+                              'service': service,
+                              'amount': round(amount, 2),
+                              'currency': group['Metrics']['UnblendedCost']['Unit']
+                          })
+              
+              costs.sort(key=lambda x: x['amount'], reverse=True)
+              total = sum(c['amount'] for c in costs)
+              
+              return {
+                  'period': f'{start_date} to {end_date}',
+                  'total_cost': round(total, 2),
+                  'services': costs[:10],
+                  'total_services': len(costs)
+              }
+          
+          def get_costs_by_date_range(params):
+              start_date = parse_date(params.get('start_date'), -30)
+              end_date = parse_date(params.get('end_date'), 0)
+              granularity = params.get('granularity', 'DAILY').upper()
+              
+              if granularity not in ['DAILY', 'MONTHLY', 'HOURLY']:
+                  granularity = 'DAILY'
+              
+              response = ce_client.get_cost_and_usage(
+                  TimePeriod={
+                      'Start': start_date,
+                      'End': end_date
+                  },
+                  Granularity=granularity,
+                  Metrics=['UnblendedCost'],
+                  GroupBy=[{'Type': 'DIMENSION', 'Key': 'SERVICE'}]
+              )
+              
+              results = []
+              for time_period in response['ResultsByTime']:
+                  period_start = time_period['TimePeriod']['Start']
+                  period_end = time_period['TimePeriod']['End']
+                  
+                  services = []
+                  total = 0
+                  
+                  for group in time_period['Groups']:
+                      service = group['Keys'][0]
+                      amount = float(group['Metrics']['UnblendedCost']['Amount'])
+                      if amount > 0:
+                          services.append({
+                              'service': service,
+                              'amount': round(amount, 2)
+                          })
+                          total += amount
+                  
+                  services.sort(key=lambda x: x['amount'], reverse=True)
+                  
+                  results.append({
+                      'period_start': period_start,
+                      'period_end': period_end,
+                      'total': round(total, 2),
+                      'top_services': services[:5]
+                  })
+              
+              return {
+                  'date_range': f'{start_date} to {end_date}',
+                  'granularity': granularity,
+                  'results': results
+              }
+          
+          def get_cost_forecast(params):
+              days = int(params.get('days', 30))
+              start_date = datetime.now().date()
+              end_date = start_date + timedelta(days=days)
+              
+              response = ce_client.get_cost_forecast(
+                  TimePeriod={
+                      'Start': start_date.strftime('%Y-%m-%d'),
+                      'End': end_date.strftime('%Y-%m-%d')
+                  },
+                  Metric='UNBLENDED_COST',
+                  Granularity='MONTHLY'
+              )
+              
+              forecast_amount = float(response['Total']['Amount'])
+              
+              return {
+                  'forecast_period': f'{start_date} to {end_date}',
+                  'forecasted_cost': round(forecast_amount, 2),
+                  'currency': response['Total']['Unit'],
+                  'days': days
+              }
+          
+          def bedrock_response(event, status_code, body):
+              return {
+                  'messageVersion': '1.0',
+                  'response': {
+                      'actionGroup': event.get('actionGroup', ''),
+                      'apiPath': event.get('apiPath', ''),
+                      'httpMethod': event.get('httpMethod', 'GET'),
+                      'httpStatusCode': status_code,
+                      'responseBody': {
+                          'application/json': {
+                              'body': json.dumps(body)
+                          }
+                      }
+                  }
+              }
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-CostExplorer'
+
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CostExplorerLambda
+      Action: lambda:InvokeFunction
+      Principal: bedrock.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:agent/*'
+
+  # ==================== BEDROCK AGENT ====================
+  
+  CostAnalysisAgent:
+    Type: AWS::Bedrock::Agent
+    Properties:
+      AgentName: !Ref AgentName
+      AgentResourceRoleArn: !GetAtt BedrockAgentRole.Arn
+      FoundationModel: !Ref BedrockModelId
+      Instruction: |
+        Eres un asistente experto en análisis de costos de AWS. Tu función es ayudar a los usuarios a:
+        
+        1. Consultar y analizar costos históricos de servicios AWS
+        2. Generar pronósticos de costos futuros
+        3. Identificar servicios con mayor gasto
+        4. Proporcionar insights sobre tendencias de costos
+        
+        Cuando respondas:
+        - Sé claro y conciso en tus explicaciones
+        - Presenta los datos de forma estructurada y fácil de entender
+        - Destaca los servicios con mayor costo
+        - Sugiere áreas de optimización cuando sea relevante
+        - Usa formato de moneda apropiado (USD con 2 decimales)
+        
+        Siempre mantén un tono profesional y útil.
+      IdleSessionTTLInSeconds: 600
+      Description: 'Agente para análisis de costos AWS con Cost Explorer'
+      Tags:
+        Name: !Sub '${AWS::StackName}-Agent'
+
+  CostAnalysisActionGroup:
+    Type: AWS::Bedrock::AgentActionGroup
+    Properties:
+      AgentId: !Ref CostAnalysisAgent
+      AgentVersion: DRAFT
+      ActionGroupName: CostExplorerActions
+      ActionGroupExecutor:
+        Lambda: !GetAtt CostExplorerLambda.Arn
+      ApiSchema:
+        Payload: |
+          {
+            "openapi": "3.0.0",
+            "info": {
+              "title": "AWS Cost Explorer API",
+              "version": "1.0.0",
+              "description": "API para obtener costos y pronósticos de AWS"
+            },
+            "paths": {
+              "/costs": {
+                "get": {
+                  "summary": "Obtener costos por servicio",
+                  "description": "Retorna los costos desglosados por servicio de AWS",
+                  "operationId": "getCosts",
+                  "parameters": [
+                    {
+                      "name": "days",
+                      "in": "query",
+                      "description": "Número de días hacia atrás (default: 30)",
+                      "required": false,
+                      "schema": {
+                        "type": "integer",
+                        "default": 30
+                      }
+                    }
+                  ],
+                  "responses": {
+                    "200": {
+                      "description": "Costos obtenidos exitosamente",
+                      "content": {
+                        "application/json": {
+                          "schema": {
+                            "type": "object",
+                            "properties": {
+                              "period": {"type": "string"},
+                              "total_cost": {"type": "number"},
+                              "services": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "service": {"type": "string"},
+                                    "amount": {"type": "number"},
+                                    "currency": {"type": "string"}
+                                  }
+                                }
+                              },
+                              "total_services": {"type": "integer"}
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "/costs-by-date": {
+                "get": {
+                  "summary": "Obtener costos por rango de fechas",
+                  "description": "Retorna los costos con granularidad personalizable",
+                  "operationId": "getCostsByDate",
+                  "parameters": [
+                    {
+                      "name": "start_date",
+                      "in": "query",
+                      "description": "Fecha de inicio (YYYY-MM-DD)",
+                      "required": false,
+                      "schema": {"type": "string", "format": "date"}
+                    },
+                    {
+                      "name": "end_date",
+                      "in": "query",
+                      "description": "Fecha de fin (YYYY-MM-DD)",
+                      "required": false,
+                      "schema": {"type": "string", "format": "date"}
+                    },
+                    {
+                      "name": "granularity",
+                      "in": "query",
+                      "description": "Granularidad de los datos",
+                      "required": false,
+                      "schema": {
+                        "type": "string",
+                        "enum": ["DAILY", "MONTHLY", "HOURLY"],
+                        "default": "DAILY"
+                      }
+                    }
+                  ],
+                  "responses": {
+                    "200": {
+                      "description": "Costos obtenidos exitosamente"
+                    }
+                  }
+                }
+              },
+              "/forecast": {
+                "get": {
+                  "summary": "Obtener pronóstico de costos",
+                  "description": "Retorna el pronóstico de costos de AWS",
+                  "operationId": "getForecast",
+                  "parameters": [
+                    {
+                      "name": "days",
+                      "in": "query",
+                      "description": "Número de días hacia adelante (default: 30)",
+                      "required": false,
+                      "schema": {
+                        "type": "integer",
+                        "default": 30
+                      }
+                    }
+                  ],
+                  "responses": {
+                    "200": {
+                      "description": "Pronóstico obtenido exitosamente"
+                    }
+                  }
+                }
+              }
+            }
+          }
+      Description: 'Action group para consultas de Cost Explorer'
+
+  AgentAlias:
+    Type: AWS::Bedrock::AgentAlias
+    Properties:
+      AgentId: !Ref CostAnalysisAgent
+      AgentAliasName: prod
+      Description: 'Alias de producción para el agente de análisis de costos'
+
+Outputs:
+  LambdaFunctionArn:
+    Description: 'ARN de la función Lambda'
+    Value: !GetAtt CostExplorerLambda.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-LambdaArn'
+  
+  LambdaFunctionName:
+    Description: 'Nombre de la función Lambda'
+    Value: !Ref CostExplorerLambda
+    Export:
+      Name: !Sub '${AWS::StackName}-LambdaName'
+  
+  BedrockAgentId:
+    Description: 'ID del agente de Bedrock'
+    Value: !Ref CostAnalysisAgent
+    Export:
+      Name: !Sub '${AWS::StackName}-AgentId'
+  
+  BedrockAgentAliasId:
+    Description: 'ID del alias del agente'
+    Value: !GetAtt AgentAlias.AgentAliasId
+    Export:
+      Name: !Sub '${AWS::StackName}-AgentAliasId'
+  
+  BedrockAgentArn:
+    Description: 'ARN del agente de Bedrock'
+    Value: !GetAtt CostAnalysisAgent.AgentArn
+    Export:
+      Name: !Sub '${AWS::StackName}-AgentArn'
+  
+  LambdaRoleArn:
+    Description: 'ARN del rol IAM de Lambda'
+    Value: !GetAtt LambdaExecutionRole.Arn
+  
+  BedrockAgentRoleArn:
+    Description: 'ARN del rol IAM del agente Bedrock'
+    Value: !GetAtt BedrockAgentRole.Arn
